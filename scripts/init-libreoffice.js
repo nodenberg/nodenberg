@@ -3,29 +3,28 @@
 /**
  * LibreOffice初期化スクリプト
  *
- * アプリケーション起動前にLibreOfficeを初期化して、
- * 初回PDF生成時の印刷設定の問題を回避します。
- * Dockerfileで呼び出して実行する。
+ * LibreOfficeのheadless変換が利用可能かを確認するスモークテスト。
+ * Dockerfileのビルド時、またはローカル診断で実行する。
  */
 
-const { exec } = require('child_process');
+const { execFile } = require('child_process');
 const { promisify } = require('util');
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
+const { pathToFileURL } = require('url');
 
-const execAsync = promisify(exec);
+const execFileAsync = promisify(execFile);
 
 async function initializeLibreOffice() {
-  console.log('[LibreOffice Init] Starting LibreOffice initialization...');
+  console.log('[LibreOffice Init] Starting LibreOffice conversion smoke test...');
 
   try {
     // LibreOfficeがインストールされているか確認
-    const { stdout } = await execAsync('soffice --version', { timeout: 5000 });
+    const { stdout } = await execFileAsync('soffice', ['--version'], { timeout: 5000 });
 
     if (!stdout.includes('LibreOffice')) {
-      console.warn('[LibreOffice Init] LibreOffice not found, skipping initialization');
-      return;
+      throw new Error('LibreOffice was not detected');
     }
 
     console.log('[LibreOffice Init] LibreOffice detected:', stdout.trim());
@@ -36,6 +35,8 @@ async function initializeLibreOffice() {
 
     try {
       const dummyXlsx = path.join(workDir, 'dummy.xlsx');
+      const profileDir = path.join(workDir, 'profile');
+      fs.mkdirSync(profileDir, { recursive: true });
 
       // 最小限の有効なxlsxファイルを作成
       // （実際のxlsxファイルの代わりに、シンプルなExcelJSで生成）
@@ -46,11 +47,20 @@ async function initializeLibreOffice() {
       await workbook.xlsx.writeFile(dummyXlsx);
 
       // LibreOfficeでPDFに変換（これで初期化される）
-      const command = `soffice --headless --convert-to pdf --outdir "${workDir}" "${dummyXlsx}"`;
-
       console.log('[LibreOffice Init] Running initialization command...');
 
-      const { stdout: convertOutput, stderr } = await execAsync(command, {
+      const { stderr } = await execFileAsync('soffice', [
+        '--headless',
+        '--nologo',
+        '--nodefault',
+        '--nofirststartwizard',
+        `-env:UserInstallation=${pathToFileURL(profileDir).href}`,
+        '--convert-to',
+        'pdf',
+        '--outdir',
+        workDir,
+        dummyXlsx,
+      ], {
         timeout: 30000,
         maxBuffer: 10 * 1024 * 1024,
       });
@@ -59,21 +69,16 @@ async function initializeLibreOffice() {
         console.warn('[LibreOffice Init] stderr:', stderr);
       }
 
-      console.log('[LibreOffice Init] Initialization complete');
-      console.log('[LibreOffice Init] User profile created at ~/.config/libreoffice/');
+      console.log('[LibreOffice Init] Smoke conversion complete');
 
     } finally {
       // 一時ファイルを削除
-      try {
-        fs.rmSync(workDir, { recursive: true, force: true });
-      } catch (error) {
-        console.warn('[LibreOffice Init] Failed to remove temp directory:', error.message);
-      }
+      fs.rmSync(workDir, { recursive: true, force: true });
     }
 
   } catch (error) {
     console.error('[LibreOffice Init] Initialization failed:', error.message);
-    console.warn('[LibreOffice Init] PDF generation may be slower on first request');
+    throw error;
   }
 }
 

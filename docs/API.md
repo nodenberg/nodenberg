@@ -104,6 +104,24 @@ curl http://localhost:3000/health
 }
 ```
 
+The unauthenticated health response contains only static service health
+information. Detailed runtime information is available from the authenticated
+status endpoint.
+
+#### Operational Status
+
+**Endpoint:** `GET /status`
+
+**Authentication:** `X-API-Key` required
+
+```bash
+curl -H "X-API-Key: YOUR_API_KEY" http://localhost:3000/status
+```
+
+The response includes non-PDF POST and PDF request/conversion queue usage, Node.js RSS,
+managed LibreOffice process count, conversion counters, Linux thread count,
+and cgroup PID usage. Requests without a valid API key return `401`.
+
 ---
 
 ### 2. Detect Placeholders

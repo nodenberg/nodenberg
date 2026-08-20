@@ -6,21 +6,51 @@ services:
       args:
         BASE_IMAGE: ${BASE_IMAGE:-node:20-bookworm@sha256:abc255963bb4311b1f81bf45f2382df39a4041d2a975b1807d05809f1bc21bbe}
         DEBIAN_SNAPSHOT: ${DEBIAN_SNAPSHOT:-20260324T000000Z}
-        LO_VERSION: ${LO_VERSION:-26.2.1}
-        LO_BASE_URL: ${LO_BASE_URL:-https://download.documentfoundation.org/libreoffice/stable/26.2.1/deb/x86_64}
-        LO_MAIN_ARCHIVE: ${LO_MAIN_ARCHIVE:-LibreOffice_26.2.1_Linux_x86-64_deb.tar.gz}
-        LO_MAIN_SHA256: ${LO_MAIN_SHA256:-9807363c8fabf79fc3562f606ce1673c4b29c3c53baca513f84e762845a093b2}
-        LO_LANGPACK_JA_ARCHIVE: ${LO_LANGPACK_JA_ARCHIVE:-LibreOffice_26.2.1_Linux_x86-64_deb_langpack_ja.tar.gz}
-        LO_LANGPACK_JA_SHA256: ${LO_LANGPACK_JA_SHA256:-bf2f212eac17226fa15f6ac7553d01ab6f6a13a9309b8fb320dafff372e43811}
+        LO_VERSION: ${LO_VERSION:-26.2.5}
+        LO_BASE_URL: ${LO_BASE_URL:-https://download.documentfoundation.org/libreoffice/stable/26.2.5/deb/x86_64}
+        LO_MAIN_ARCHIVE: ${LO_MAIN_ARCHIVE:-LibreOffice_26.2.5_Linux_x86-64_deb.tar.gz}
+        LO_MAIN_SHA256: ${LO_MAIN_SHA256:-2f03bfb2ac9f33ea7c77331b4b7a23300fb0ed7443566046bf8b5bc51c1bed1e}
+        LO_LANGPACK_JA_ARCHIVE: ${LO_LANGPACK_JA_ARCHIVE:-LibreOffice_26.2.5_Linux_x86-64_deb_langpack_ja.tar.gz}
+        LO_LANGPACK_JA_SHA256: ${LO_LANGPACK_JA_SHA256:-ad41c9a4c94013115319bbb9b165ea18417747be4e7049df87c48c0a12d1a339}
     container_name: nodenberg-api
+    # LibreOfficeは帳票によってメモリとプロセス数を多く消費するため、
+    # コンテナ側でも上限を設定する（.envで変更可能）。
+    mem_limit: ${NODENBERG_MEM_LIMIT:-2g}
+    pids_limit: ${NODENBERG_PIDS_LIMIT:-256}
+    init: ${NODENBERG_INIT:-true}
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=256m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     ports:
       - "3200:3100"
     environment:
       - NODE_ENV=production
+      - NODE_OPTIONS=--max-old-space-size=${NODENBERG_NODE_MAX_OLD_SPACE_MB:-512}
+      - HOME=/tmp
+      - XDG_CACHE_HOME=/tmp
+      - XDG_CONFIG_HOME=/tmp
       - PORT=3100
-      - API_KEY=${API_KEY:-default-secret-key-please-change-this}
+      - API_KEY=${API_KEY:?API_KEY is required}
+      - CORS_ALLOWED_ORIGINS=${CORS_ALLOWED_ORIGINS:-}
       - DEBUG_IMAGE_LAYOUT=${DEBUG_IMAGE_LAYOUT:-false}
       - DEBUG_SOFFICE_COMMAND=${DEBUG_SOFFICE_COMMAND:-false}
+      - API_MAX_CONCURRENCY=${API_MAX_CONCURRENCY:-2}
+      - API_MAX_QUEUE=${API_MAX_QUEUE:-4}
+      - API_MAX_RSS_MB=${API_MAX_RSS_MB:-768}
+      - API_MAX_REQUEST_MB=${API_MAX_REQUEST_MB:-20}
+      - HTTP_REQUEST_TIMEOUT_MS=${HTTP_REQUEST_TIMEOUT_MS:-30000}
+      - HTTP_HEADERS_TIMEOUT_MS=${HTTP_HEADERS_TIMEOUT_MS:-15000}
+      - HTTP_SOCKET_TIMEOUT_MS=${HTTP_SOCKET_TIMEOUT_MS:-70000}
+      - PDF_MAX_CONCURRENCY=${PDF_MAX_CONCURRENCY:-1}
+      - PDF_MAX_QUEUE=${PDF_MAX_QUEUE:-2}
+      - PDF_MAX_RSS_MB=${PDF_MAX_RSS_MB:-640}
+      - PDF_MAX_REQUEST_MB=${PDF_MAX_REQUEST_MB:-20}
+      - PDF_MAX_OUTPUT_MB=${PDF_MAX_OUTPUT_MB:-32}
+      - PDF_MAX_TIMEOUT_MS=${PDF_MAX_TIMEOUT_MS:-60000}
     # volumes:
       # Optional: Mount templates directory if needed
       # - ./templates:/app/templates:ro
@@ -33,6 +63,11 @@ services:
       timeout: 10s
       retries: 3
       start_period: 40s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     networks:
       - nodenberg-network
 

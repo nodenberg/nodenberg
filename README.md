@@ -75,11 +75,68 @@ npm run dev
 ### Express API (default: Port 3000 / Docker: Port 3200)
 
 - **GET  /health** - Health check (no API key required)
+- **GET  /status** - Detailed operational status (API key required)
 - **POST /template/placeholders** - Detect placeholders in template
 - **POST /template/info** - Get template information
 - **POST /template/validate** - Validate template metadata (optional JSON template generation)
 - **POST /generate/excel** - Generate Excel file (supports table expansion)
 - **POST /generate/pdf** - Generate PDF file (requires LibreOffice)
+
+### PDF/LibreOffice resource protection
+
+PDF conversion starts a dedicated headless LibreOffice process for each request.
+Each conversion receives a private `UserInstallation` profile, so concurrent
+requests do not share a LibreOffice profile. The process is started without a
+shell, is subject to the request timeout, and its process group (including
+descendants) is terminated on timeout or abnormal termination. After every
+conversion the server emits a structured `soffice.process.observation` log and,
+on Linux, includes `/proc/self/task` and cgroup `pids.current`/`pids.max`
+measurements. A remaining process is cleaned up; if cleanup cannot be confirmed,
+the conversion fails explicitly and the API process exits so the Docker restart
+policy can restore a clean process namespace.
+
+Authenticated POST requests are bounded before JSON parsing. PDF conversion has
+an additional, stricter LibreOffice limit. Set these environment variables to tune them:
+
+| Variable | Default | Description |
+| --- | ---: | --- |
+| `API_MAX_CONCURRENCY` | `2` | Maximum non-PDF authenticated POST requests processed simultaneously |
+| `API_MAX_QUEUE` | `4` | Maximum waiting non-PDF POST requests; overflow returns HTTP `503` |
+| `API_MAX_RSS_MB` | `768` | Reject new non-PDF POST work at or above this Node.js RSS value |
+| `API_MAX_REQUEST_MB` | `20` | Maximum JSON body size for non-PDF endpoints |
+| `HTTP_REQUEST_TIMEOUT_MS` | `30000` | Maximum time to receive and complete an HTTP request |
+| `HTTP_HEADERS_TIMEOUT_MS` | `15000` | Maximum time to receive HTTP headers |
+| `HTTP_SOCKET_TIMEOUT_MS` | `70000` | Socket idle timeout; must exceed the PDF timeout by at least 5 seconds |
+| `PDF_MAX_CONCURRENCY` | `1` | Maximum simultaneous LibreOffice conversions |
+| `PDF_MAX_QUEUE` | `2` | Maximum waiting conversions; overflow returns HTTP `503` with code `PDF_CONVERSION_CAPACITY_EXCEEDED` |
+| `PDF_MAX_RSS_MB` | `640` | Reject new conversions at or above this Node.js RSS value with HTTP `503` |
+| `PDF_MAX_REQUEST_MB` | `20` | Maximum JSON body size for PDF endpoints |
+| `PDF_MAX_OUTPUT_MB` | `32` | Maximum generated PDF size before Base64 encoding |
+| `PDF_MAX_TIMEOUT_MS` | `60000` | Maximum request-selectable LibreOffice timeout |
+
+Invalid values are configuration errors; they are not silently replaced. The
+LibreOffice installation/version probe is cached briefly so each request does
+not spawn an extra `--version` process.
+
+Browser access is denied cross-origin by default. Set `CORS_ALLOWED_ORIGINS` to
+a comma-separated allowlist such as `https://app.example.com`. Server-to-server
+requests without an `Origin` header are unaffected.
+
+Docker Compose also applies runtime defenses. Defaults are `2g` memory,
+`256` PIDs, `512MB` V8 old-space, and `init: true`. The container runs as the
+unprivileged `node` user with a read-only root filesystem, dropped capabilities,
+a bounded `/tmp`, and bounded JSON logs.
+
+`PDF_MAX_RSS_MB` is an admission-control safeguard for the Node.js process. It
+does not include LibreOffice child-process memory. The Docker memory limit is
+the hard limit for Node.js and LibreOffice together. `GET /status` reports the
+queue, managed LibreOffice process count, cleanup counters, Node.js RSS, Linux thread
+count, and cgroup PID usage.
+
+The production cleanup guarantee targets the supplied Linux Docker container.
+Windows development runs use `taskkill /T`, but Windows cannot reliably discover
+a detached descendant after its launcher has already exited without a native Job
+Object helper. Do not use the bare Windows process mode for production workloads.
 
 ### Print Layout Options
 
@@ -138,29 +195,30 @@ Placeholder formats:
 ```bash
 npm run build
 
-# Start production server (runs LibreOffice init + starts API)
+# Start production server
 npm start
 ```
 
 ## Troubleshooting
 
-### PDF Print Settings Issue on First Generation
+### LibreOffice conversion smoke test
 
-**Problem**: The first PDF generation after server start may have incorrect print settings, but subsequent generations work correctly.
-
-**Cause**: LibreOffice requires initialization on first run to create its user profile. During this initialization, Excel file parsing may be incomplete.
-
-**Solution**: The application automatically initializes LibreOffice on startup (in production mode with `npm start`). For development mode, you can manually initialize:
+The Docker image build runs a headless conversion and fails when LibreOffice is
+not usable. In a bare local development environment, run the same smoke test
+manually:
 
 ```bash
-# Manually initialize LibreOffice
+# Verify a headless LibreOffice conversion
 npm run init-libreoffice
 
 # Then start development server
 npm run dev
 ```
 
-**Docker**: The Docker image pre-initializes LibreOffice during build, so this issue won't occur in containerized deployments.
+Each API conversion uses a new private LibreOffice profile. Runtime startup does
+not execute the smoke-test command. This
+prevents a timed-out initialization process from surviving while the long-running
+API server starts.
 
 ### Code Changes Not Reflected
 
@@ -192,16 +250,14 @@ npm run build
 npm start
 ```
 
-**Note**: Production runs a LibreOffice initialization step on startup.
-
 ### Available Commands
 
 | Command | Description |
 |---------|-------------|
 | `npm run dev` | Start development server (with cache) |
 | `npm run build` | Build TypeScript to `dist/` |
-| `npm start` | Initialize LibreOffice + start server |
-| `npm run start:no-init` | Start server without LibreOffice init |
+| `npm start` | Start the built server without an unmanaged LibreOffice init process |
+| `npm run init-libreoffice` | Run a headless LibreOffice conversion smoke test |
 
 ## Architecture
 

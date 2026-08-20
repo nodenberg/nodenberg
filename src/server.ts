@@ -1,20 +1,95 @@
 import 'dotenv/config';
+import { createHash, timingSafeEqual } from 'crypto';
 import express, { Request, Response, NextFunction } from 'express';
-import cors from 'cors';
+import cors, { CorsOptions } from 'cors';
 import { ExcelGenerator } from './lib/excelGenerator';
 import { PDFGenerator } from './lib/pdfGenerator';
+import {
+  assertPdfMemoryAvailable,
+  assertPdfRuntimeSafe,
+  createConfiguredPdfConversionLimiter,
+  getPdfConversionHealth,
+  isPdfConversionRejectedError,
+  PdfConversionCapacityError,
+  PdfConversionLimiter,
+  shutdownSofficeProcesses,
+} from './lib/sofficeConverter';
 import { ExcelTemplateManager } from './lib/excelTemplateManager';
 import { PrintLayoutOptions, validatePrintLayoutOptions } from './lib/placeholderReplacer';
 
 const app = express();
 const port = process.env.PORT || 3000;
 const API_KEY = process.env.API_KEY;
+const API_KEY_DIGEST = API_KEY ? createHash('sha256').update(API_KEY).digest() : undefined;
+const CORS_ALLOWED_ORIGINS = new Set(
+  (process.env.CORS_ALLOWED_ORIGINS || '')
+    .split(',')
+    .map((origin) => origin.trim())
+    .filter(Boolean)
+);
+const API_MAX_CONCURRENCY = readIntegerSetting('API_MAX_CONCURRENCY', 2, 1, 64);
+const API_MAX_QUEUE = readIntegerSetting('API_MAX_QUEUE', 4, 0, 1024);
+const API_MAX_RSS_MB = readIntegerSetting('API_MAX_RSS_MB', 768, 64, 1_048_576);
+const API_MAX_REQUEST_MB = readIntegerSetting('API_MAX_REQUEST_MB', 20, 1, 100);
+const PDF_MAX_REQUEST_MB = readIntegerSetting('PDF_MAX_REQUEST_MB', 20, 1, 100);
+const MAX_PDF_TIMEOUT_MS = readIntegerSetting('PDF_MAX_TIMEOUT_MS', 60_000, 1_000, 300_000);
+const HTTP_REQUEST_TIMEOUT_MS = readIntegerSetting('HTTP_REQUEST_TIMEOUT_MS', 30_000, 1_000, 300_000);
+const HTTP_HEADERS_TIMEOUT_MS = readIntegerSetting('HTTP_HEADERS_TIMEOUT_MS', 15_000, 1_000, 300_000);
+const HTTP_SOCKET_TIMEOUT_MS = readIntegerSetting('HTTP_SOCKET_TIMEOUT_MS', 70_000, 1_000, 600_000);
+if (HTTP_HEADERS_TIMEOUT_MS > HTTP_REQUEST_TIMEOUT_MS) {
+  throw new Error('HTTP_HEADERS_TIMEOUT_MS must be less than or equal to HTTP_REQUEST_TIMEOUT_MS');
+}
+if (HTTP_SOCKET_TIMEOUT_MS < MAX_PDF_TIMEOUT_MS + 5_000) {
+  throw new Error('HTTP_SOCKET_TIMEOUT_MS must be at least PDF_MAX_TIMEOUT_MS + 5000');
+}
+const apiRequestLimiter = new PdfConversionLimiter({
+  maxConcurrent: API_MAX_CONCURRENCY,
+  maxQueue: API_MAX_QUEUE,
+});
+const pdfRequestLimiter = createConfiguredPdfConversionLimiter();
+// Expressの既定ルーティング（大文字小文字を区別せず、末尾スラッシュを許容）と一致させる。
+const PDF_PATH_PATTERN = /^\/generate\/pdf(?:\/by-display-order)?\/?$/i;
+let shuttingDown = false;
+
+function readIntegerSetting(name: string, defaultValue: number, min: number, max: number): number {
+  const raw = process.env[name];
+  if (raw === undefined || raw.trim() === '') return defaultValue;
+  const value = Number(raw);
+  if (!Number.isInteger(value) || value < min || value > max) {
+    throw new Error(`${name} must be an integer between ${min} and ${max}`);
+  }
+  return value;
+}
+
+function attachRequestPermit(
+  res: Response,
+  release: () => void,
+  workStarted: () => boolean
+): () => void {
+  let released = false;
+  const releaseOnce = () => {
+    if (released) return;
+    released = true;
+    release();
+  };
+  res.once('finish', releaseOnce);
+  res.once('close', () => {
+    if (!workStarted()) releaseOnce();
+  });
+  return releaseOnce;
+}
 
 // Middleware
-app.use(cors());
-app.use(express.json({ limit: '50mb' }));
+const corsOptions: CorsOptions = {
+  origin(origin, callback) {
+    const allowed = !origin || CORS_ALLOWED_ORIGINS.has(origin) || CORS_ALLOWED_ORIGINS.has('*');
+    callback(null, allowed);
+  },
+  allowedHeaders: ['Content-Type', 'X-API-Key'],
+};
+app.use(cors(corsOptions));
 // Preflight (OPTIONS) は API_KEY 認証の前に通す（ブラウザからの POST が CORS preflight になるため）
-app.options(/.*/, cors());
+app.options(/.*/, cors(corsOptions));
 
 // API Key Authentication Middleware (required)
 const apiKeyAuth = (req: Request, res: Response, next: NextFunction) => {
@@ -36,9 +111,12 @@ const apiKeyAuth = (req: Request, res: Response, next: NextFunction) => {
   }
 
   // Check for API key in header
-  const providedKey = req.headers['x-api-key'] as string;
+  const providedKey = req.headers['x-api-key'];
 
-  if (!providedKey || providedKey !== API_KEY) {
+  const providedDigest = typeof providedKey === 'string'
+    ? createHash('sha256').update(providedKey).digest()
+    : undefined;
+  if (!providedDigest || !API_KEY_DIGEST || !timingSafeEqual(providedDigest, API_KEY_DIGEST)) {
     return res.status(401).json({
       error: 'Unauthorized',
       message: 'Valid API key required. Provide it in the X-API-Key header.',
@@ -51,17 +129,145 @@ const apiKeyAuth = (req: Request, res: Response, next: NextFunction) => {
 // Apply API key authentication to all routes
 app.use(apiKeyAuth);
 
+// 認証済みPOST全体を本文解析前に有限化し、Excel生成・テンプレート解析も含めて
+// 大容量リクエストが無制限に同時展開されないようにする。
+app.use(async (req: Request, res: Response, next: NextFunction) => {
+  if (req.method !== 'POST' || PDF_PATH_PATTERN.test(req.path)) return next();
+
+  let release: (() => void) | undefined;
+  try {
+    release = await apiRequestLimiter.acquire();
+    if (shuttingDown) {
+      release();
+      return res.status(503).json({
+        error: 'Server is shutting down',
+        code: 'SERVER_SHUTTING_DOWN',
+      });
+    }
+    const rssBytes = process.memoryUsage().rss;
+    const maxRssBytes = API_MAX_RSS_MB * 1024 * 1024;
+    if (rssBytes >= maxRssBytes) {
+      release();
+      return res.status(503).json({
+        error: 'Request capacity exceeded',
+        code: 'REQUEST_MEMORY_LIMIT_EXCEEDED',
+      });
+    }
+  } catch (error) {
+    release?.();
+    if (error instanceof PdfConversionCapacityError) {
+      return res.status(503).json({
+        error: 'Request capacity exceeded',
+        code: 'REQUEST_CAPACITY_EXCEEDED',
+      });
+    }
+    return next(error);
+  }
+
+  if (req.destroyed || res.destroyed) {
+    release();
+    return;
+  }
+
+  res.locals.apiWorkStarted = false;
+  res.locals.apiRequestRelease = attachRequestPermit(
+    res,
+    release,
+    () => res.locals.apiWorkStarted === true
+  );
+  next();
+});
+
+// PDFリクエストは本文をメモリへ展開する前に有限キューへ入れる。
+// これにより、同時に多数の巨大Base64本文をJSON解析してOOMへ至る経路を抑止する。
+app.use(async (req: Request, res: Response, next: NextFunction) => {
+  if (req.method !== 'POST' || !PDF_PATH_PATTERN.test(req.path)) {
+    return next();
+  }
+
+  let release: (() => void) | undefined;
+  try {
+    release = await pdfRequestLimiter.acquire();
+    if (shuttingDown) {
+      release();
+      return res.status(503).json({
+        error: 'Server is shutting down',
+        code: 'SERVER_SHUTTING_DOWN',
+      });
+    }
+    assertPdfRuntimeSafe();
+    assertPdfMemoryAvailable(process.memoryUsage().rss);
+  } catch (error) {
+    release?.();
+    if (isPdfConversionRejectedError(error)) {
+      return res.status(error.statusCode).json({
+        error: 'PDF conversion capacity exceeded',
+        code: error.code,
+        details: error.message,
+      });
+    }
+    return next(error);
+  }
+
+  // 待機中にクライアントが切断済みなら、取得した枠を直ちに返す。
+  if (req.destroyed || res.destroyed) {
+    release();
+    return;
+  }
+
+  res.locals.pdfWorkStarted = false;
+  res.locals.pdfRequestRelease = attachRequestPermit(
+    res,
+    release,
+    () => res.locals.pdfWorkStarted === true
+  );
+  next();
+});
+
+// 認証・PDF容量制御を通過したリクエストだけ本文をメモリへ展開する。
+const defaultJsonParser = express.json({ limit: `${API_MAX_REQUEST_MB}mb` });
+const pdfJsonParser = express.json({ limit: `${PDF_MAX_REQUEST_MB}mb` });
+app.use((req: Request, res: Response, next: NextFunction) => {
+  const parser = req.method === 'POST' && PDF_PATH_PATTERN.test(req.path)
+    ? pdfJsonParser
+    : defaultJsonParser;
+  parser(req, res, (error) => {
+    if (!error && req.method === 'POST') res.locals.apiWorkStarted = true;
+    next(error);
+  });
+});
+
 // Error handling helper
 const handleError = (res: Response, error: unknown, message: string) => {
   console.error(message, error);
-  res.status(500).json({
+  const errorCode = (error as Error & { code?: string }).code;
+  const statusCode = isPdfConversionRejectedError(error)
+    ? error.statusCode
+    : errorCode === 'SOFFICE_TIMEOUT'
+      ? 504
+      : 500;
+  const exposeDetails = process.env.NODE_ENV !== 'production' ||
+    isPdfConversionRejectedError(error) || errorCode === 'SOFFICE_TIMEOUT';
+  if ((error as Error & { code?: string }).code === 'PDF_CONVERSION_CLEANUP_UNSAFE') {
+    let restartTriggered = false;
+    const restart = () => {
+      if (restartTriggered) return;
+      restartTriggered = true;
+      void shutdown('PDF_CLEANUP_UNSAFE');
+    };
+    res.once('finish', restart);
+    res.once('close', restart);
+  }
+  res.status(statusCode).json({
     error: message,
-    details: error instanceof Error ? error.message : String(error),
+    ...(exposeDetails ? { details: error instanceof Error ? error.message : String(error) } : {}),
+    ...(isPdfConversionRejectedError(error) || errorCode === 'SOFFICE_TIMEOUT'
+      ? { code: errorCode }
+      : {}),
   });
 };
 
 type SheetSelectBy = 'id' | 'name';
-const MAX_PDF_TIMEOUT_MS = 300000;
 
 function parsePrintLayoutRequestOptions(body: any): { printLayout?: PrintLayoutOptions } {
   const rawOptions = body?.options;
@@ -165,6 +371,22 @@ app.get('/health', (req: Request, res: Response) => {
   });
 });
 
+// Detailed operational information is authenticated by the global API key middleware.
+app.get('/status', (req: Request, res: Response) => {
+  const pdfConversion = getPdfConversionHealth();
+  res.json({
+    status: pdfConversion.nodeMemory.acceptingPdfConversions && pdfConversion.runtimeSafe
+      ? 'ok'
+      : 'degraded',
+    timestamp: new Date().toISOString(),
+    service: 'Nodenberg API Server',
+    version: '0.0.1',
+    apiRequests: apiRequestLimiter.getStats(),
+    pdfRequests: pdfRequestLimiter.getStats(),
+    pdfConversion,
+  });
+});
+
 // ===== Template Management Endpoints =====
 
 /**
@@ -196,6 +418,8 @@ app.post('/template/placeholders', async (req: Request, res: Response) => {
     }
   } catch (error) {
     handleError(res, error, 'Failed to find placeholders');
+  } finally {
+    res.locals.apiRequestRelease?.();
   }
 });
 
@@ -221,6 +445,8 @@ app.post('/template/info', async (req: Request, res: Response) => {
     });
   } catch (error) {
     handleError(res, error, 'Failed to get template info');
+  } finally {
+    res.locals.apiRequestRelease?.();
   }
 });
 
@@ -246,6 +472,8 @@ app.post('/template/sheets', async (req: Request, res: Response) => {
     });
   } catch (error) {
     handleError(res, error, 'Failed to get sheet list');
+  } finally {
+    res.locals.apiRequestRelease?.();
   }
 });
 
@@ -278,6 +506,8 @@ async function handleTemplateValidate(req: Request, res: Response) {
     });
   } catch (error) {
     handleError(res, error, 'Failed to validate template');
+  } finally {
+    res.locals.apiRequestRelease?.();
   }
 }
 
@@ -355,6 +585,8 @@ app.post('/generate/excel', async (req: Request, res: Response) => {
     });
   } catch (error) {
     handleError(res, error, 'Failed to generate Excel');
+  } finally {
+    res.locals.apiRequestRelease?.();
   }
 });
 
@@ -422,6 +654,8 @@ app.post('/generate/excel/by-display-order', async (req: Request, res: Response)
     });
   } catch (error) {
     handleError(res, error, 'Failed to generate Excel');
+  } finally {
+    res.locals.apiRequestRelease?.();
   }
 });
 
@@ -430,6 +664,7 @@ app.post('/generate/excel/by-display-order', async (req: Request, res: Response)
  * Generate PDF file from Excel template (requires LibreOffice)
  */
 app.post('/generate/pdf', async (req: Request, res: Response) => {
+  res.locals.pdfWorkStarted = true;
   try {
     const { templateBase64, data } = req.body;
 
@@ -464,7 +699,6 @@ app.post('/generate/pdf', async (req: Request, res: Response) => {
       return res.status(503).json({
         error: 'LibreOffice is not installed',
         details: 'PDF generation requires LibreOffice. Please install it from https://www.libreoffice.org/download/download/',
-        sofficeCommand: generator.getSofficeCommand(),
         installInstructions: {
           windows: 'Download and install from https://www.libreoffice.org/download/download/',
           macOS: 'Run: brew install --cask libreoffice',
@@ -473,17 +707,17 @@ app.post('/generate/pdf', async (req: Request, res: Response) => {
       });
     }
 
-    let pdfBuffer: Buffer;
+    let selector: ReturnType<typeof parseSheetSelector>;
     try {
-      const selector = parseSheetSelector(req.body);
-      const pdfOptions = { ...sofficeOptions, ...(selector || {}), printLayout };
-      pdfBuffer = await generator.generatePDF(templateBase64, data, pdfOptions);
+      selector = parseSheetSelector(req.body);
     } catch (e) {
       return res.status(400).json({
         error: 'Invalid sheet selector',
         details: e instanceof Error ? e.message : String(e),
       });
     }
+    const pdfOptions = { ...sofficeOptions, ...(selector || {}), printLayout };
+    const pdfBuffer = await generator.generatePDF(templateBase64, data, pdfOptions);
 
     // Convert Buffer to base64
     const base64Result = pdfBuffer.toString('base64');
@@ -495,6 +729,9 @@ app.post('/generate/pdf', async (req: Request, res: Response) => {
     });
   } catch (error) {
     handleError(res, error, 'Failed to generate PDF');
+  } finally {
+    res.locals.pdfRequestRelease?.();
+    res.locals.apiRequestRelease?.();
   }
 });
 
@@ -503,6 +740,7 @@ app.post('/generate/pdf', async (req: Request, res: Response) => {
  * Generate PDF by selecting a sheet via display order (1-based)
  */
 app.post('/generate/pdf/by-display-order', async (req: Request, res: Response) => {
+  res.locals.pdfWorkStarted = true;
   try {
     const { templateBase64, data } = req.body;
 
@@ -536,7 +774,6 @@ app.post('/generate/pdf/by-display-order', async (req: Request, res: Response) =
       return res.status(503).json({
         error: 'LibreOffice is not installed',
         details: 'PDF generation requires LibreOffice. Please install it from https://www.libreoffice.org/download/download/',
-        sofficeCommand: generator.getSofficeCommand(),
         installInstructions: {
           windows: 'Download and install from https://www.libreoffice.org/download/download/',
           macOS: 'Run: brew install --cask libreoffice',
@@ -545,7 +782,7 @@ app.post('/generate/pdf/by-display-order', async (req: Request, res: Response) =
       });
     }
 
-    let pdfBuffer: Buffer;
+    let selectedSheetName: string;
     try {
       const displayOrder = parseDisplayOrder(req.body);
       const excelGenerator = new ExcelGenerator();
@@ -557,15 +794,15 @@ app.post('/generate/pdf/by-display-order', async (req: Request, res: Response) =
           details: `displayOrder=${displayOrder} is out of range (1..${sheets.length})`,
         });
       }
-
-      const pdfOptions = { ...sofficeOptions, sheetName: selectedSheet.name, printLayout };
-      pdfBuffer = await generator.generatePDF(templateBase64, data, pdfOptions);
+      selectedSheetName = selectedSheet.name;
     } catch (e) {
       return res.status(400).json({
         error: 'Invalid displayOrder',
         details: e instanceof Error ? e.message : String(e),
       });
     }
+    const pdfOptions = { ...sofficeOptions, sheetName: selectedSheetName, printLayout };
+    const pdfBuffer = await generator.generatePDF(templateBase64, data, pdfOptions);
 
     const base64Result = pdfBuffer.toString('base64');
 
@@ -576,31 +813,48 @@ app.post('/generate/pdf/by-display-order', async (req: Request, res: Response) =
     });
   } catch (error) {
     handleError(res, error, 'Failed to generate PDF');
+  } finally {
+    res.locals.pdfRequestRelease?.();
+    res.locals.apiRequestRelease?.();
+  }
+});
+
+// JSON parser and unexpected middleware errors must not fall through to Express's HTML error page.
+app.use((error: unknown, req: Request, res: Response, next: NextFunction) => {
+  if (res.headersSent) return next(error);
+  const parserError = error as Error & { status?: number; type?: string };
+  try {
+    if (parserError.type === 'entity.too.large' || parserError.status === 413) {
+      return res.status(413).json({
+        error: 'Request body is too large',
+        code: 'REQUEST_BODY_LIMIT_EXCEEDED',
+      });
+    }
+    if (parserError instanceof SyntaxError && parserError.status === 400) {
+      return res.status(400).json({ error: 'Invalid JSON body' });
+    }
+    console.error('Unhandled request error:', error);
+    return res.status(500).json({ error: 'Internal Server Error' });
+  } finally {
+    res.locals.pdfRequestRelease?.();
+    res.locals.apiRequestRelease?.();
   }
 });
 
 // ===== 404 Handler =====
 app.use((req: Request, res: Response) => {
-  res.status(404).json({
-    error: 'Not Found',
-    message: `Endpoint ${req.method} ${req.path} does not exist`,
-    availableEndpoints: [
-      'GET /health',
-      'POST /template/placeholders',
-      'POST /template/info',
-      'POST /template/sheets',
-      'POST /template/validate',
-      'POST /template/upload',
-      'POST /generate/excel',
-      'POST /generate/excel/by-display-order',
-      'POST /generate/pdf',
-      'POST /generate/pdf/by-display-order',
-    ],
-  });
+  try {
+    res.status(404).json({
+      error: 'Not Found',
+      message: `Endpoint ${req.method} ${req.path} does not exist`,
+    });
+  } finally {
+    res.locals.apiRequestRelease?.();
+  }
 });
 
 // ===== Start Server =====
-app.listen(port, () => {
+const server = app.listen(port, () => {
   console.log('╔══════════════════════════════════════════════════════════════╗');
   console.log('║                                                              ║');
   console.log('║   Nodenberg API Server                                       ║');
@@ -614,6 +868,7 @@ app.listen(port, () => {
   console.log('');
   console.log('Available Endpoints:');
   console.log('  • GET  /health');
+  console.log('  • GET  /status');
   console.log('  • POST /template/placeholders');
   console.log('  • POST /template/info');
   console.log('  • POST /template/sheets');
@@ -627,14 +882,34 @@ app.listen(port, () => {
   console.log('Press Ctrl+C to stop');
   console.log('');
 });
+server.requestTimeout = HTTP_REQUEST_TIMEOUT_MS;
+server.headersTimeout = HTTP_HEADERS_TIMEOUT_MS;
+server.setTimeout(HTTP_SOCKET_TIMEOUT_MS);
 
 // ===== Graceful Shutdown =====
-process.on('SIGTERM', () => {
-  console.log('SIGTERM received, shutting down gracefully...');
-  process.exit(0);
-});
+async function shutdown(signal: 'SIGTERM' | 'SIGINT' | 'PDF_CLEANUP_UNSAFE'): Promise<void> {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`${signal} received, shutting down gracefully...`);
 
-process.on('SIGINT', () => {
-  console.log('\nSIGINT received, shutting down gracefully...');
-  process.exit(0);
-});
+  const serverClosed = new Promise<void>((resolve, reject) => {
+    server.close((error) => error ? reject(error) : resolve());
+  });
+  const deadline = new Promise<never>((_, reject) => {
+    setTimeout(() => reject(new Error('Graceful shutdown timed out')), 10_000).unref();
+  });
+
+  try {
+    await Promise.race([
+      Promise.all([shutdownSofficeProcesses(), serverClosed]),
+      deadline,
+    ]);
+    process.exit(0);
+  } catch (error) {
+    console.error('Graceful shutdown failed:', error);
+    process.exit(1);
+  }
+}
+
+process.once('SIGTERM', () => void shutdown('SIGTERM'));
+process.once('SIGINT', () => void shutdown('SIGINT'));
