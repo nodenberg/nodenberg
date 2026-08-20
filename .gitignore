@@ -41,6 +41,7 @@ node_modules/.cache
 
 # output
 /output
+/manual-outputs/
 build.log
 
 # test
