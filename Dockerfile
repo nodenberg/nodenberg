@@ -4,12 +4,12 @@ ARG BASE_IMAGE=node:20-bookworm@sha256:abc255963bb4311b1f81bf45f2382df39a4041d2a
 FROM ${BASE_IMAGE}
 
 ARG DEBIAN_SNAPSHOT=20260324T000000Z
-ARG LO_VERSION=26.2.1
+ARG LO_VERSION=26.2.5
 ARG LO_BASE_URL=https://download.documentfoundation.org/libreoffice/stable/${LO_VERSION}/deb/x86_64
 ARG LO_MAIN_ARCHIVE=LibreOffice_${LO_VERSION}_Linux_x86-64_deb.tar.gz
-ARG LO_MAIN_SHA256=9807363c8fabf79fc3562f606ce1673c4b29c3c53baca513f84e762845a093b2
+ARG LO_MAIN_SHA256=2f03bfb2ac9f33ea7c77331b4b7a23300fb0ed7443566046bf8b5bc51c1bed1e
 ARG LO_LANGPACK_JA_ARCHIVE=LibreOffice_${LO_VERSION}_Linux_x86-64_deb_langpack_ja.tar.gz
-ARG LO_LANGPACK_JA_SHA256=bf2f212eac17226fa15f6ac7553d01ab6f6a13a9309b8fb320dafff372e43811
+ARG LO_LANGPACK_JA_SHA256=ad41c9a4c94013115319bbb9b165ea18417747be4e7049df87c48c0a12d1a339
 
 # Pin Debian package sources to a snapshot for reproducible dependency resolution.
 RUN set -eux; \
@@ -82,11 +82,13 @@ COPY . .
 # Build the application
 RUN npm run build
 
-# Initialize LibreOffice user profile to prevent first-run issues
-RUN node scripts/init-libreoffice.js || true
+# Fail the image build unless a headless LibreOffice smoke conversion succeeds.
+RUN node scripts/init-libreoffice.js
 
 # Expose port
-EXPOSE 3000
+EXPOSE 3100
+
+USER node
 
 # Start the application
 CMD ["npm", "start"]

@@ -54,7 +54,7 @@ docker build -t nodenberg-api .
 # Run the container
 docker run -d \
   -p 3200:3100 \
-  -e API_KEY=your-secret-api-key \
+  -e API_KEY=change-me \
   -e PORT=3100 \
   --name nodenberg-api \
   nodenberg-api
@@ -75,11 +75,32 @@ npm run dev
 ### Express API (default: Port 3000 / Docker: Port 3200)
 
 - **GET  /health** - Health check (no API key required)
+- **GET  /status** - Detailed operational status (API key required)
 - **POST /template/placeholders** - Detect placeholders in template
 - **POST /template/info** - Get template information
 - **POST /template/validate** - Validate template metadata (optional JSON template generation)
 - **POST /generate/excel** - Generate Excel file (supports table expansion)
 - **POST /generate/pdf** - Generate PDF file (requires LibreOffice)
+
+### PDF/LibreOffice resource protection
+
+PDF generation is bounded by startup environment variables. Operators can tune
+concurrent LibreOffice conversions, queue depth, request and output size limits,
+timeouts, Node.js RSS admission, and Docker memory/PID limits without changing
+API request payloads.
+
+API clients receive broad failure classes:
+
+- `401` for authentication failure
+- `413 REQUEST_BODY_LIMIT_EXCEEDED` when the request body exceeds the configured limit
+- `503 RESOURCE_LIMIT_EXCEEDED` when server resource or conversion limits reject work
+
+The response intentionally does not expose the exact limiter. Server
+administrators should check structured logs and authenticated `GET /status` for
+the concrete tuning signal.
+
+See [docs/ENVIRONMENT.md](docs/ENVIRONMENT.md) for the environment variable
+reference and tuning examples.
 
 ### Print Layout Options
 
@@ -138,29 +159,30 @@ Placeholder formats:
 ```bash
 npm run build
 
-# Start production server (runs LibreOffice init + starts API)
+# Start production server
 npm start
 ```
 
 ## Troubleshooting
 
-### PDF Print Settings Issue on First Generation
+### LibreOffice conversion smoke test
 
-**Problem**: The first PDF generation after server start may have incorrect print settings, but subsequent generations work correctly.
-
-**Cause**: LibreOffice requires initialization on first run to create its user profile. During this initialization, Excel file parsing may be incomplete.
-
-**Solution**: The application automatically initializes LibreOffice on startup (in production mode with `npm start`). For development mode, you can manually initialize:
+The Docker image build runs a headless conversion and fails when LibreOffice is
+not usable. In a bare local development environment, run the same smoke test
+manually:
 
 ```bash
-# Manually initialize LibreOffice
+# Verify a headless LibreOffice conversion
 npm run init-libreoffice
 
 # Then start development server
 npm run dev
 ```
 
-**Docker**: The Docker image pre-initializes LibreOffice during build, so this issue won't occur in containerized deployments.
+Each API conversion uses a new private LibreOffice profile. Runtime startup does
+not execute the smoke-test command. This
+prevents a timed-out initialization process from surviving while the long-running
+API server starts.
 
 ### Code Changes Not Reflected
 
@@ -192,16 +214,14 @@ npm run build
 npm start
 ```
 
-**Note**: Production runs a LibreOffice initialization step on startup.
-
 ### Available Commands
 
 | Command | Description |
 |---------|-------------|
 | `npm run dev` | Start development server (with cache) |
 | `npm run build` | Build TypeScript to `dist/` |
-| `npm start` | Initialize LibreOffice + start server |
-| `npm run start:no-init` | Start server without LibreOffice init |
+| `npm start` | Start the built server without an unmanaged LibreOffice init process |
+| `npm run init-libreoffice` | Run a headless LibreOffice conversion smoke test |
 
 ## Architecture
 

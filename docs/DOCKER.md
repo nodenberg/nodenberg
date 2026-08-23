@@ -51,6 +51,9 @@ curl http://localhost:3200/health
 #   "service": "Nodenberg API Server",
 #   "version": "0.0.1"
 # }
+
+# Authenticated detailed operational status
+curl -H "X-API-Key: ${API_KEY}" http://localhost:3200/status
 ```
 
 ## Docker Compose Commands
@@ -126,7 +129,7 @@ docker build -t nodenberg-api:latest .
 docker run -d \
   --name nodenberg-api \
   -p 3100:3100 \
-  -e API_KEY=your-secret-api-key-here \
+  -e API_KEY=change-me \
   -e PORT=3100 \
   nodenberg-api:latest
 ```
@@ -146,19 +149,19 @@ docker rm nodenberg-api
 
 ## Environment Variables
 
-Variables used by Docker Compose:
+Docker Compose reads `.env` from the project root. `API_KEY` is required and
+Compose fails fast when it is missing.
 
-| Variable | Default | Description |
-| --- | --- | --- |
-| `PORT` | `3100` | API server port |
-| `API_KEY` | `default-secret-key-please-change-this` | API authentication key (required) |
-| `NODE_ENV` | `production` | Runtime environment |
+Runtime tuning is documented in [ENVIRONMENT.md](ENVIRONMENT.md). That reference
+covers API authentication, CORS, request admission, PDF/LibreOffice concurrency,
+queue depth, request/output limits, HTTP timeouts, and Docker memory/PID limits.
+Changing these values requires restarting the container.
 
 ### Option 1: `.env` file
 
 ```bash
 PORT=3100
-API_KEY=your-secret-api-key-here
+API_KEY=change-me
 NODE_ENV=production
 ```
 
@@ -167,13 +170,13 @@ NODE_ENV=production
 ```yaml
 environment:
   - PORT=3100
-  - API_KEY=your-secret-api-key-here
+  - API_KEY=change-me
 ```
 
 ### Option 3: command line
 
 ```bash
-API_KEY=your-key docker compose up -d
+API_KEY=change-me docker compose up -d
 ```
 
 ## Security
@@ -260,14 +263,26 @@ docker compose exec nodenberg-api bash
 # Verify LibreOffice
 soffice --version
 
-# Reinitialize LibreOffice
+# Run the LibreOffice conversion smoke test
 node scripts/init-libreoffice.js
 ```
 
 ### Memory issues
 
 ```bash
-# Add memory limits in docker-compose.yml
+# docker-compose.yml already sets a configurable memory and PID limit.
+# Override these values in .env when required:
+NODENBERG_MEM_LIMIT=2g
+NODENBERG_PIDS_LIMIT=256
+NODENBERG_INIT=true
+PDF_MAX_RSS_MB=640
+```
+
+The unauthenticated `/health` response contains only static service health information.
+Use `GET /status` with `X-API-Key` for resource and conversion details.
+
+# For Swarm deployments, add platform-specific deploy limits as well:
+```yaml
 services:
   nodenberg-api:
     deploy:
@@ -277,6 +292,12 @@ services:
         reservations:
           memory: 1G
 ```
+
+PDF conversion is bounded inside the Node process as well. Each conversion uses
+a private LibreOffice `UserInstallation` profile and is terminated as a process
+group on timeout or abnormal exit. The server logs structured process and Linux
+`/proc/self/task`/cgroup PID observations after every conversion; a remaining
+process causes an explicit conversion failure and API process restart after cleanup.
 
 ## Production Deployment
 
@@ -403,8 +424,8 @@ npm test
 ### Test API from host
 
 ```bash
-# Set API key
-export API_KEY="your-secret-api-key"
+# Set this in your shell before running the examples.
+# The commands below read the API key from the existing environment.
 
 # Health check
 curl http://localhost:3200/health
@@ -412,7 +433,7 @@ curl http://localhost:3200/health
 # Get template info (requires API key)
 curl -X POST \
   -H "Content-Type: application/json" \
-  -H "X-API-Key: $API_KEY" \
+  -H "X-API-Key: change-me" \
   -d '{"templateBase64":"..."}' \
   http://localhost:3200/template/info
 ```
