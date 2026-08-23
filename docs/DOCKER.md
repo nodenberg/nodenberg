@@ -129,7 +129,7 @@ docker build -t nodenberg-api:latest .
 docker run -d \
   --name nodenberg-api \
   -p 3100:3100 \
-  -e API_KEY=your-secret-api-key-here \
+  -e API_KEY=change-me \
   -e PORT=3100 \
   nodenberg-api:latest
 ```
@@ -149,37 +149,19 @@ docker rm nodenberg-api
 
 ## Environment Variables
 
-Variables used by Docker Compose:
+Docker Compose reads `.env` from the project root. `API_KEY` is required and
+Compose fails fast when it is missing.
 
-| Variable | Default | Description |
-| --- | --- | --- |
-| `PORT` | `3100` | API server port |
-| `API_KEY` | none | API authentication key; Compose fails fast when it is missing |
-| `NODE_ENV` | `production` | Runtime environment |
-| `CORS_ALLOWED_ORIGINS` | empty | Comma-separated browser origin allowlist |
-| `API_MAX_CONCURRENCY` | `2` | Maximum simultaneous non-PDF authenticated POST requests |
-| `API_MAX_QUEUE` | `4` | Maximum waiting non-PDF POST requests |
-| `API_MAX_RSS_MB` | `768` | Reject new non-PDF POST work at or above this Node.js RSS value |
-| `API_MAX_REQUEST_MB` | `20` | Maximum JSON body size for non-PDF endpoints |
-| `HTTP_REQUEST_TIMEOUT_MS` | `30000` | HTTP request timeout |
-| `HTTP_HEADERS_TIMEOUT_MS` | `15000` | HTTP headers timeout |
-| `HTTP_SOCKET_TIMEOUT_MS` | `70000` | Socket idle timeout; at least 5 seconds above the PDF timeout |
-| `PDF_MAX_CONCURRENCY` | `1` | Maximum simultaneous LibreOffice conversions |
-| `PDF_MAX_QUEUE` | `2` | Maximum waiting conversions; overflow returns HTTP 503 |
-| `PDF_MAX_RSS_MB` | `640` | Reject new PDF conversions at or above this Node.js RSS value |
-| `PDF_MAX_REQUEST_MB` | `20` | Maximum JSON body size for PDF endpoints |
-| `PDF_MAX_OUTPUT_MB` | `32` | Maximum generated PDF size before Base64 encoding |
-| `PDF_MAX_TIMEOUT_MS` | `60000` | Maximum request-selectable LibreOffice timeout |
-| `NODENBERG_MEM_LIMIT` | `2g` | Compose service memory limit |
-| `NODENBERG_PIDS_LIMIT` | `256` | Compose service PID limit |
-| `NODENBERG_INIT` | `true` | Enable the Compose init process for child reaping |
-| `NODENBERG_NODE_MAX_OLD_SPACE_MB` | `512` | V8 old-space limit inside the container |
+Runtime tuning is documented in [ENVIRONMENT.md](ENVIRONMENT.md). That reference
+covers API authentication, CORS, request admission, PDF/LibreOffice concurrency,
+queue depth, request/output limits, HTTP timeouts, and Docker memory/PID limits.
+Changing these values requires restarting the container.
 
 ### Option 1: `.env` file
 
 ```bash
 PORT=3100
-API_KEY=your-secret-api-key-here
+API_KEY=change-me
 NODE_ENV=production
 ```
 
@@ -188,13 +170,13 @@ NODE_ENV=production
 ```yaml
 environment:
   - PORT=3100
-  - API_KEY=your-secret-api-key-here
+  - API_KEY=change-me
 ```
 
 ### Option 3: command line
 
 ```bash
-API_KEY=your-key docker compose up -d
+API_KEY=change-me docker compose up -d
 ```
 
 ## Security
@@ -451,7 +433,7 @@ curl http://localhost:3200/health
 # Get template info (requires API key)
 curl -X POST \
   -H "Content-Type: application/json" \
-  -H "X-API-Key: <your-api-key>" \
+  -H "X-API-Key: change-me" \
   -d '{"templateBase64":"..."}' \
   http://localhost:3200/template/info
 ```

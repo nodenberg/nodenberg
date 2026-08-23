@@ -49,6 +49,8 @@ const apiRequestLimiter = new PdfConversionLimiter({
 const pdfRequestLimiter = createConfiguredPdfConversionLimiter();
 // Expressの既定ルーティング（大文字小文字を区別せず、末尾スラッシュを許容）と一致させる。
 const PDF_PATH_PATTERN = /^\/generate\/pdf(?:\/by-display-order)?\/?$/i;
+const RESOURCE_LIMIT_ERROR = 'Resource limit exceeded';
+const RESOURCE_LIMIT_CODE = 'RESOURCE_LIMIT_EXCEEDED';
 let shuttingDown = false;
 
 function readIntegerSetting(name: string, defaultValue: number, min: number, max: number): number {
@@ -77,6 +79,23 @@ function attachRequestPermit(
     if (!workStarted()) releaseOnce();
   });
   return releaseOnce;
+}
+
+function logResourceLimitRejection(scope: string, error: unknown): void {
+  const code = (error as Error & { code?: string }).code || 'UNKNOWN_RESOURCE_LIMIT';
+  console.warn('Resource limit rejected request', {
+    scope,
+    code,
+    details: error instanceof Error ? error.message : String(error),
+  });
+}
+
+function sendResourceLimitExceeded(res: Response) {
+  return res.status(503).json({
+    error: RESOURCE_LIMIT_ERROR,
+    code: RESOURCE_LIMIT_CODE,
+    message: 'Server resource limits rejected the request. Retry later or contact the server administrator.',
+  });
 }
 
 // Middleware
@@ -148,18 +167,14 @@ app.use(async (req: Request, res: Response, next: NextFunction) => {
     const maxRssBytes = API_MAX_RSS_MB * 1024 * 1024;
     if (rssBytes >= maxRssBytes) {
       release();
-      return res.status(503).json({
-        error: 'Request capacity exceeded',
-        code: 'REQUEST_MEMORY_LIMIT_EXCEEDED',
-      });
+      logResourceLimitRejection('api-rss', new Error(`rssBytes=${rssBytes}, maxRssBytes=${maxRssBytes}`));
+      return sendResourceLimitExceeded(res);
     }
   } catch (error) {
     release?.();
     if (error instanceof PdfConversionCapacityError) {
-      return res.status(503).json({
-        error: 'Request capacity exceeded',
-        code: 'REQUEST_CAPACITY_EXCEEDED',
-      });
+      logResourceLimitRejection('api-queue', error);
+      return sendResourceLimitExceeded(res);
     }
     return next(error);
   }
@@ -200,11 +215,8 @@ app.use(async (req: Request, res: Response, next: NextFunction) => {
   } catch (error) {
     release?.();
     if (isPdfConversionRejectedError(error)) {
-      return res.status(error.statusCode).json({
-        error: 'PDF conversion capacity exceeded',
-        code: error.code,
-        details: error.message,
-      });
+      logResourceLimitRejection('pdf-admission', error);
+      return sendResourceLimitExceeded(res);
     }
     return next(error);
   }
@@ -242,12 +254,12 @@ const handleError = (res: Response, error: unknown, message: string) => {
   console.error(message, error);
   const errorCode = (error as Error & { code?: string }).code;
   const statusCode = isPdfConversionRejectedError(error)
-    ? error.statusCode
+    ? 503
     : errorCode === 'SOFFICE_TIMEOUT'
       ? 504
       : 500;
-  const exposeDetails = process.env.NODE_ENV !== 'production' ||
-    isPdfConversionRejectedError(error) || errorCode === 'SOFFICE_TIMEOUT';
+  const exposeDetails = (process.env.NODE_ENV !== 'production' && !isPdfConversionRejectedError(error)) ||
+    errorCode === 'SOFFICE_TIMEOUT';
   if ((error as Error & { code?: string }).code === 'PDF_CONVERSION_CLEANUP_UNSAFE') {
     let restartTriggered = false;
     const restart = () => {
@@ -259,11 +271,16 @@ const handleError = (res: Response, error: unknown, message: string) => {
     res.once('close', restart);
   }
   res.status(statusCode).json({
-    error: message,
+    error: isPdfConversionRejectedError(error) ? RESOURCE_LIMIT_ERROR : message,
     ...(exposeDetails ? { details: error instanceof Error ? error.message : String(error) } : {}),
-    ...(isPdfConversionRejectedError(error) || errorCode === 'SOFFICE_TIMEOUT'
-      ? { code: errorCode }
-      : {}),
+    ...(isPdfConversionRejectedError(error)
+      ? {
+          code: RESOURCE_LIMIT_CODE,
+          message: 'Server resource limits rejected the request. Retry later or contact the server administrator.',
+        }
+      : errorCode === 'SOFFICE_TIMEOUT'
+        ? { code: errorCode }
+        : {}),
   });
 };
 

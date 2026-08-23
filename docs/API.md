@@ -30,7 +30,7 @@ API key authentication is **required** for all endpoints except `/health`.
 1. Create a `.env` file in the project root (copy from `.env.example`)
 2. Set the `API_KEY` environment variable:
    ```bash
-   API_KEY=your-secret-api-key-here
+   API_KEY=change-me
    ```
 3. Restart the server
 
@@ -47,7 +47,7 @@ openssl rand -hex 32
 Include the API key in the `X-API-Key` header for all requests:
 
 ```bash
-curl -H "X-API-Key: your-secret-api-key-here" \
+curl -H "X-API-Key: change-me" \
   http://localhost:3000/template/placeholders
 ```
 
@@ -78,6 +78,28 @@ curl -H "X-API-Key: your-secret-api-key-here" \
   "message": "API_KEY is not configured on the server. Please set API_KEY in .env file."
 }
 ```
+
+**Request Body Too Large (413)** - JSON body exceeds the configured endpoint limit:
+```json
+{
+  "error": "Request body is too large",
+  "code": "REQUEST_BODY_LIMIT_EXCEEDED"
+}
+```
+
+**Resource Limit Exceeded (503)** - Server capacity or resource guard rejected work:
+```json
+{
+  "error": "Resource limit exceeded",
+  "code": "RESOURCE_LIMIT_EXCEEDED",
+  "message": "Server resource limits rejected the request. Retry later or contact the server administrator."
+}
+```
+
+`RESOURCE_LIMIT_EXCEEDED` is intentionally broad. Clients can distinguish it
+from authentication and payload-size failures, but the exact limiter is kept in
+server logs and authenticated `GET /status` so operators can tune the deployment
+without exposing internal capacity details.
 
 ---
 
@@ -120,7 +142,8 @@ curl -H "X-API-Key: YOUR_API_KEY" http://localhost:3000/status
 
 The response includes non-PDF POST and PDF request/conversion queue usage, Node.js RSS,
 managed LibreOffice process count, conversion counters, Linux thread count,
-and cgroup PID usage. Requests without a valid API key return `401`.
+and cgroup PID usage. Requests without a valid API key return `401`. Use this
+endpoint with server logs to diagnose `RESOURCE_LIMIT_EXCEEDED` responses.
 
 ---
 
@@ -903,30 +926,32 @@ npm run init-libreoffice
 
 ---
 
-## Rate Limits
+## Operational Limits
 
-Currently **no rate limits** are implemented.
+Authenticated POST requests are bounded by startup environment variables before
+JSON parsing. PDF generation has additional LibreOffice-specific controls for
+conversion concurrency, queue depth, request size, output size, timeout, and RSS
+admission. See [ENVIRONMENT.md](ENVIRONMENT.md) for the full reference and
+tuning examples.
 
-For production use, consider adding:
-- Rate limiting middleware (express-rate-limit)
-- Authentication (JWT)
-- Request size limits (already set to 50MB)
+Client-visible operational failures are grouped deliberately:
+
+- `413 REQUEST_BODY_LIMIT_EXCEEDED` means the request body exceeds the configured endpoint limit.
+- `503 RESOURCE_LIMIT_EXCEEDED` means server capacity or resource controls rejected the request.
+
+The API does not expose which individual resource control was hit. Server
+administrators should inspect logs for `Resource limit rejected request` and use
+`GET /status` for queue, memory, process, thread, and cgroup PID signals.
 
 ---
 
 ## CORS
 
-CORS is enabled for all origins:
-```typescript
-app.use(cors());
-```
-
-For production, restrict to specific origins:
-```typescript
-app.use(cors({
-  origin: 'https://yourdomain.com'
-}));
-```
+Browser access is denied cross-origin by default. Set `CORS_ALLOWED_ORIGINS` to
+a comma-separated allowlist such as `https://app.example.com`. Server-to-server
+requests without an `Origin` header are unaffected. Preflight `OPTIONS` requests
+are allowed without API key, but actual API requests still require `X-API-Key`
+except for `/health`.
 
 ---
 

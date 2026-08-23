@@ -150,7 +150,51 @@ async function verifyStatusAuthentication(): Promise<void> {
   }
 }
 
+
+async function verifyResourceLimitClassification(): Promise<void> {
+  const port = await reservePort();
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const child = spawn(process.execPath, [require.resolve('tsx/cli'), 'src/server.ts'], {
+    env: {
+      ...process.env,
+      API_KEY: testApiKey,
+      PORT: String(port),
+      API_MAX_RSS_MB: '64',
+    },
+    stdio: 'ignore',
+  });
+
+  try {
+    await waitForHealth(`${baseUrl}/health`);
+
+    const response = await fetch(`${baseUrl}/template/info`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-API-Key': testApiKey,
+      },
+      body: JSON.stringify({ templateBase64: 'AA==' }),
+    });
+    assert.equal(response.status, 503);
+    const body = await response.json() as Record<string, unknown>;
+    assert.equal(body.error, 'Resource limit exceeded');
+    assert.equal(body.code, 'RESOURCE_LIMIT_EXCEEDED');
+    assert.equal(body.message, 'Server resource limits rejected the request. Retry later or contact the server administrator.');
+    assert.equal(Object.hasOwn(body, 'details'), false);
+  } finally {
+    child.kill('SIGTERM');
+    await new Promise<void>((resolve) => {
+      child.once('exit', () => resolve());
+      setTimeout(() => {
+        child.kill('SIGKILL');
+        resolve();
+      }, 12_000).unref();
+    });
+  }
+}
+
 verifyStatusAuthentication()
+  .then(verifyResourceLimitClassification)
   .then(() => console.log('status authentication verification passed'))
   .catch((error: unknown) => {
     console.error(error);
